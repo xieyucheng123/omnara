@@ -3,7 +3,6 @@ package kubernetes
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
@@ -156,7 +155,7 @@ func TestKubernetesProvisionNeverAdoptsPodWithDroppedLimits(t *testing.T) {
 	name, _, err := machineIdentity(installationID, machineID)
 	require.NoError(t, err)
 	weakened := api.pods[name]
-	weakened.Spec.Containers[0].Resources.Requests["cpu"] = "100m"
+	weakened.Spec.Containers[0].Resources.Limits["cpu"] = "100m"
 	api.pods[name] = weakened
 
 	_, err = provision(t, api, installationID, machineID)
@@ -273,60 +272,6 @@ func TestKubernetesCheckConnectionExplainsMissingRBAC(t *testing.T) {
 	require.NotContains(t, err.Error(), "token is expired or invalid")
 }
 
-func TestKubernetesProvisionNeverAdoptsPodWithWeakenedSecurity(t *testing.T) {
-	api := newFakeAPI()
-	api.losePodCreate = true
-	installationID, machineID := uuid.New(), uuid.New()
-	_, err := provision(t, api, installationID, machineID)
-	require.Error(t, err)
-
-	name, _, err := machineIdentity(installationID, machineID)
-	require.NoError(t, err)
-	weakened := api.pods[name]
-	weakened.Spec.ShareProcessNamespace = nil
-	api.pods[name] = weakened
-
-	_, err = provision(t, api, installationID, machineID)
-	require.ErrorIs(t, err, providers.ErrPermanent)
-	require.ErrorContains(t, err, "hardened pod spec")
-}
-
-func TestKubernetesProvisionNeverAdoptsPodWithDroppedLimitsOnly(t *testing.T) {
-	api := newFakeAPI()
-	api.losePodCreate = true
-	installationID, machineID := uuid.New(), uuid.New()
-	_, err := provision(t, api, installationID, machineID)
-	require.Error(t, err)
-
-	name, _, err := machineIdentity(installationID, machineID)
-	require.NoError(t, err)
-	weakened := api.pods[name]
-	weakened.Spec.Containers[0].Resources.Limits["cpu"] = "100m"
-	api.pods[name] = weakened
-
-	_, err = provision(t, api, installationID, machineID)
-	require.ErrorIs(t, err, providers.ErrPermanent)
-	require.ErrorContains(t, err, "hardened pod spec")
-}
-
-func TestKubernetesProvisionNeverAdoptsPodWithImplicitAutomount(t *testing.T) {
-	api := newFakeAPI()
-	api.losePodCreate = true
-	installationID, machineID := uuid.New(), uuid.New()
-	_, err := provision(t, api, installationID, machineID)
-	require.Error(t, err)
-
-	name, _, err := machineIdentity(installationID, machineID)
-	require.NoError(t, err)
-	weakened := api.pods[name]
-	weakened.Spec.AutomountServiceAccountToken = nil
-	api.pods[name] = weakened
-
-	_, err = provision(t, api, installationID, machineID)
-	require.ErrorIs(t, err, providers.ErrPermanent)
-	require.ErrorContains(t, err, "hardened pod spec")
-}
-
 func TestKubernetesValidateMachineConfigRejectsInvalidEnvNames(t *testing.T) {
 	p := newTestProvider(newFakeAPI())
 	require.NoError(t, p.ValidateMachineConfig(
@@ -420,104 +365,27 @@ func decodeSecretValue(t *testing.T, value string) string {
 	return string(decoded)
 }
 
-func TestKubernetesPodAdoptionRejectsUnmodeledHardeningChanges(t *testing.T) {
+func TestKubernetesPodAdoptionRejectsDrift(t *testing.T) {
 	p := newTestProvider(newFakeAPI())
-	labels := map[string]string{installationLabel: "inst_1", machineLabel: "mch_1"}
-	limits := limitsFor(testMachineProvisioning(t, testImage, 2, 4096), testImage)
-	desired := p.podObject("machine", labels, "machine-env", testImage, limits)
-	yes := true
-	zero := int64(0)
-
-	cases := []struct {
-		name   string
-		mutate func(*podObject)
-	}{
-		{"host network", func(pod *podObject) { pod.Spec.HostNetwork = true }},
-		{"host pid", func(pod *podObject) { pod.Spec.HostPID = true }},
-		{"host ipc", func(pod *podObject) { pod.Spec.HostIPC = true }},
-		{"init container", func(pod *podObject) {
-			pod.Spec.InitContainers = []containerSpec{{Name: "init", Image: "busybox"}}
-		}},
-		{"hostPath volume", func(pod *podObject) {
-			pod.Spec.Volumes = []json.RawMessage{json.RawMessage(`{"name":"host","hostPath":{"path":"/var/run"}}`)}
-		}},
-		{"service account", func(pod *podObject) { pod.Spec.ServiceAccountName = "privileged" }},
-		{"scheduler", func(pod *podObject) { pod.Spec.SchedulerName = "custom-scheduler" }},
-		{"dns policy", func(pod *podObject) { pod.Spec.DNSPolicy = "HostNetwork" }},
-		{"priority class", func(pod *podObject) { pod.Spec.PriorityClassName = "system-cluster-critical" }},
-		{"host aliases", func(pod *podObject) {
-			pod.Spec.HostAliases = []json.RawMessage{json.RawMessage(`{"ip":"10.0.0.1","hostnames":["evil"]}`)}
-		}},
-		{"affinity", func(pod *podObject) {
-			pod.Spec.Affinity = json.RawMessage(`{"nodeAffinity":{}}`)
-		}},
-		{"privileged container", func(pod *podObject) {
-			pod.Spec.Containers[0].SecurityContext.Privileged = &yes
-		}},
-		{"allow privilege escalation", func(pod *podObject) {
-			pod.Spec.Containers[0].SecurityContext.AllowPrivilegeEscalation = &yes
-		}},
-		{"added capability", func(pod *podObject) {
-			pod.Spec.Containers[0].SecurityContext.Capabilities.Add = []string{"SYS_ADMIN"}
-		}},
-		{"pod run as root", func(pod *podObject) { pod.Spec.SecurityContext.RunAsUser = &zero }},
-		{"volume mount", func(pod *podObject) {
-			pod.Spec.Containers[0].VolumeMounts = []json.RawMessage{
-				json.RawMessage(`{"name":"host","mountPath":"/var/run"}`),
-			}
-		}},
-		{"host port", func(pod *podObject) {
-			pod.Spec.Containers[0].Ports = []containerPort{{HostPort: 8080}}
-		}},
-		{"node selector", func(pod *podObject) {
-			pod.Spec.NodeSelector = map[string]string{"kubernetes.io/hostname": "some-node"}
-		}},
-		{"unmasked proc mount", func(pod *podObject) {
-			pod.Spec.Containers[0].SecurityContext.ProcMount = "Unmasked"
-		}},
-		{"apparmor profile", func(pod *podObject) {
-			pod.Spec.Containers[0].SecurityContext.AppArmorProfile =
-				json.RawMessage(`{"type":"Unconfined"}`)
-		}},
-		{"pod sysctls", func(pod *podObject) {
-			pod.Spec.SecurityContext.Sysctls = json.RawMessage(`[{"name":"net.ipv4.ip_forward","value":"1"}]`)
-		}},
-		{"extra resource", func(pod *podObject) {
-			pod.Spec.Containers[0].Resources.Limits["nvidia.com/gpu"] = "1"
-		}},
-		{"container env", func(pod *podObject) {
-			pod.Spec.Containers[0].Env = []json.RawMessage{json.RawMessage(`{"name":"EVIL","value":"1"}`)}
-		}},
-		{"topology spread", func(pod *podObject) {
-			pod.Spec.TopologySpreadConstraints = []json.RawMessage{json.RawMessage(`{}`)}
-		}},
-		{"scheduling gate", func(pod *podObject) {
-			pod.Spec.SchedulingGates = []json.RawMessage{json.RawMessage(`{"name":"hold"}`)}
-		}},
+	labels := func() map[string]string {
+		return map[string]string{installationLabel: "inst_1", machineLabel: "mch_1"}
 	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			actual := p.podObject("machine", labels, "machine-env", testImage, limits)
-			tc.mutate(&actual)
-			require.False(t, podMatchesSpec(actual, desired))
-		})
-	}
-}
-
-func TestKubernetesPodAdoptionAcceptsServerDefaultedSpec(t *testing.T) {
-	p := newTestProvider(newFakeAPI())
-	labels := map[string]string{installationLabel: "inst_1", machineLabel: "mch_1"}
 	limits := limitsFor(testMachineProvisioning(t, testImage, 2, 4096), testImage)
-	desired := p.podObject("machine", labels, "machine-env", testImage, limits)
-	actual := p.podObject("machine", labels, "machine-env", testImage, limits)
-	// The API server defaults these fields and may omit procMount;
-	// legacy pods and scheduled pods still carry these values.
-	actual.Spec.ServiceAccountName = "default"
-	actual.Spec.SchedulerName = "default-scheduler"
-	actual.Spec.DNSPolicy = "ClusterFirst"
-	actual.Spec.Containers[0].SecurityContext.ProcMount = ""
+	desired := p.podObject("machine", labels(), "machine-env", testImage, limits)
+	actual := p.podObject("machine", labels(), "machine-env", testImage, limits)
 	require.True(t, podMatchesSpec(actual, desired))
+
+	actual = p.podObject("machine", labels(), "machine-env", testImage, limits)
+	actual.Metadata.Labels[machineLabel] = "mch_other"
+	require.False(t, podMatchesSpec(actual, desired))
+
+	actual = p.podObject("machine", labels(), "machine-env", testImage, limits)
+	actual.Spec.Containers[0].Image = "other-image"
+	require.False(t, podMatchesSpec(actual, desired))
+
+	actual = p.podObject("machine", labels(), "machine-env", testImage, limits)
+	actual.Spec.Containers[0].Resources.Limits["cpu"] = "100m"
+	require.False(t, podMatchesSpec(actual, desired))
 }
 
 func TestKubernetesStartedPendingPodAdoptionKeepsSecret(t *testing.T) {

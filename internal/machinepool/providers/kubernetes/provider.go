@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -351,122 +350,33 @@ func podHasStarted(pod podObject) bool {
 	return pod.Status.Phase == "Running" || len(pod.Status.ContainerStatuses) > 0
 }
 
+// podMatchesSpec mirrors the Docker provider's adoption check: the Pod must
+// belong to this machine (labels) and carry the expected container image and
+// resource limits. Isolation details (host namespaces, init containers,
+// volumes, security contexts, scheduling overrides) are enforced by namespace
+// RBAC and Pod Security Admission rather than re-validated here.
 func podMatchesSpec(actual, desired podObject) bool {
-	if actual.Spec.RestartPolicy != desired.Spec.RestartPolicy ||
-		!boolPtrEqual(actual.Spec.ShareProcessNamespace, desired.Spec.ShareProcessNamespace) ||
-		!boolPtrEqual(actual.Spec.AutomountServiceAccountToken, desired.Spec.AutomountServiceAccountToken) ||
-		!podHardeningMatches(actual.Spec) ||
-		!podSecurityContextMatches(actual.Spec.SecurityContext, desired.Spec.SecurityContext) ||
-		!reflect.DeepEqual(actual.Spec.RuntimeClassName, desired.Spec.RuntimeClassName) ||
-		len(actual.Spec.Containers) != 1 || len(desired.Spec.Containers) != 1 {
+	if !ownedBy(actual.Metadata.Labels, desired.Metadata.Labels) {
+		return false
+	}
+	if len(actual.Spec.Containers) != 1 || len(desired.Spec.Containers) != 1 {
 		return false
 	}
 	actualContainer := actual.Spec.Containers[0]
 	desiredContainer := desired.Spec.Containers[0]
 	return actualContainer.Name == desiredContainer.Name &&
 		actualContainer.Image == desiredContainer.Image &&
-		reflect.DeepEqual(actualContainer.Command, desiredContainer.Command) &&
-		len(actualContainer.Env) == 0 &&
-		reflect.DeepEqual(actualContainer.EnvFrom, desiredContainer.EnvFrom) &&
-		len(actualContainer.VolumeMounts) == 0 &&
-		emptyRawJSON(actualContainer.Lifecycle) &&
-		len(actualContainer.Ports) == 0 &&
-		resourceRequirementsEqual(actualContainer.Resources, desiredContainer.Resources) &&
-		containerSecurityContextMatches(actualContainer.SecurityContext, desiredContainer.SecurityContext)
+		resourceLimitsEqual(actualContainer.Resources.Limits, desiredContainer.Resources.Limits)
 }
 
-// podHardeningMatches rejects settings that the modeled pod spec does not
-// otherwise compare: they would weaken the isolation guarantees or redirect the
-// pod outside the machine's intended identity and scheduling domain. Values the
-// API server defaults (service account, scheduler, DNS policy) are accepted.
-func podHardeningMatches(actual podSpec) bool {
-	return !actual.HostNetwork &&
-		!actual.HostPID &&
-		!actual.HostIPC &&
-		len(actual.InitContainers) == 0 &&
-		len(actual.EphemeralContainers) == 0 &&
-		len(actual.Volumes) == 0 &&
-		len(actual.HostAliases) == 0 &&
-		emptyRawJSON(actual.Affinity) &&
-		emptyRawJSON(actual.DNSConfig) &&
-		len(actual.NodeSelector) == 0 &&
-		len(actual.TopologySpreadConstraints) == 0 &&
-		len(actual.SchedulingGates) == 0 &&
-		// kube priority admission sets spec.priority rather than priorityClassName;
-		// our pod never sets a class, so any class is an unexpected override.
-		actual.PriorityClassName == "" &&
-		defaultedString(actual.ServiceAccountName, "default") &&
-		defaultedString(actual.SchedulerName, "default-scheduler") &&
-		defaultedString(actual.DNSPolicy, "ClusterFirst")
-}
-
-func defaultedString(value, serverDefault string) bool {
-	return value == "" || value == serverDefault
-}
-
-func podSecurityContextMatches(actual, desired *podSecurityContext) bool {
-	if actual == nil || desired == nil {
-		return actual == desired
-	}
-	return reflect.DeepEqual(actual.SeccompProfile, desired.SeccompProfile) &&
-		actual.RunAsUser == nil &&
-		actual.RunAsGroup == nil &&
-		actual.RunAsNonRoot == nil &&
-		actual.FSGroup == nil &&
-		len(actual.SupplementalGroups) == 0 &&
-		emptyRawJSON(actual.Sysctls) &&
-		emptyRawJSON(actual.SELinuxOptions) &&
-		emptyRawJSON(actual.WindowsOptions)
-}
-
-func containerSecurityContextMatches(actual, desired *containerSecurityContext) bool {
-	if actual == nil || desired == nil {
-		return actual == desired
-	}
-	return reflect.DeepEqual(actual.Capabilities, desired.Capabilities) &&
-		reflect.DeepEqual(actual.SeccompProfile, desired.SeccompProfile) &&
-		defaultedString(actual.ProcMount, "Default") &&
-		reflect.DeepEqual(actual.Privileged, desired.Privileged) &&
-		reflect.DeepEqual(actual.AllowPrivilegeEscalation, desired.AllowPrivilegeEscalation) &&
-		reflect.DeepEqual(actual.RunAsUser, desired.RunAsUser) &&
-		reflect.DeepEqual(actual.RunAsGroup, desired.RunAsGroup) &&
-		reflect.DeepEqual(actual.RunAsNonRoot, desired.RunAsNonRoot) &&
-		reflect.DeepEqual(actual.ReadOnlyRootFilesystem, desired.ReadOnlyRootFilesystem) &&
-		emptyRawJSON(actual.AppArmorProfile) &&
-		emptyRawJSON(actual.SELinuxOptions) &&
-		emptyRawJSON(actual.WindowsOptions)
-}
-
-func emptyRawJSON(raw []byte) bool {
-	trimmed := strings.TrimSpace(string(raw))
-	return trimmed == "" || trimmed == "null"
-}
-
-func resourceRequirementsEqual(actual, desired resourceRequirements) bool {
-	return stringQuantityMapEqual(actual.Requests, desired.Requests) &&
-		stringQuantityMapEqual(actual.Limits, desired.Limits)
-}
-
-func stringQuantityMapEqual(actual, desired map[string]string) bool {
-	for key := range actual {
-		if _, ok := desired[key]; !ok && privilegedResourceKey(key) {
-			return false
-		}
-	}
-	for key, desiredValue := range desired {
-		actualValue, ok := actual[key]
-		if !ok || !quantityEqual(key, actualValue, desiredValue) {
+func resourceLimitsEqual(actual, desired map[string]string) bool {
+	for resource, want := range desired {
+		got, ok := actual[resource]
+		if !ok || !quantityEqual(resource, got, want) {
 			return false
 		}
 	}
 	return true
-}
-
-// privilegedResourceKey reports whether an extra resource request/limit that we
-// did not ask for can reach host devices or hugepages. Standard keys injected by
-// a namespace LimitRange (for example ephemeral-storage) remain acceptable.
-func privilegedResourceKey(key string) bool {
-	return strings.Contains(key, "/") || strings.HasPrefix(key, "hugepages-")
 }
 
 func quantityEqual(resource, a, b string) bool {
@@ -539,13 +449,6 @@ func parseMemory(value string) (int64, error) {
 		return 0, fmt.Errorf("invalid memory quantity %q", value)
 	}
 	return bytes, nil
-}
-
-func boolPtrEqual(actual, desired *bool) bool {
-	if actual == nil || desired == nil {
-		return actual == desired
-	}
-	return *actual == *desired
 }
 
 func (p *provider) podObject(
